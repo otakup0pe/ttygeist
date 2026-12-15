@@ -174,6 +174,35 @@ class TestStatus:
         assert "b" in status["devices"]
         assert status["block_list"] == []
 
+    def test_status_includes_suspended(self):
+        cfg = Config(devices={"a": DeviceConfig(name="a", serial="S1")})
+        reg = DeviceRegistry(cfg)
+        assert reg.status()["devices"]["a"]["suspended"] is False
+        reg.suspend("a")
+        assert reg.status()["devices"]["a"]["suspended"] is True
+        assert reg.devices["a"].connected is False
+
+    @patch("ttygeist.serial_manager.serial.Serial")
+    def test_resume_without_serial_manager_connects(self, mock_serial_cls):
+        mock_sm = MagicMock()
+        mock_sm.is_connected = False
+        mock_sm.is_open = True
+        mock_sm.in_waiting = 0
+        mock_sm.read.return_value = b""
+        mock_serial_cls.return_value = mock_sm
+        cfg = Config(devices={"a": DeviceConfig(name="a", port="/dev/ttyACM0")})
+        reg = DeviceRegistry(cfg)
+        reg.suspend("a")
+        assert reg.devices["a"].suspended is True
+
+        # Simulate resume arriving while no SerialManager exists (e.g. after unplug sweep).
+        reg.devices["a"].serial_manager = None
+        result = reg.resume("a")
+        assert result["success"] is True
+        assert reg.devices["a"].suspended is False
+        assert reg.devices["a"].serial_manager is not None
+        reg.disconnect_all()
+
 
 class TestFirmwarePatterns:
     def test_compile_patterns(self):

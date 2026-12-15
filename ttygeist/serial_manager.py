@@ -1,7 +1,12 @@
+import codecs
+import contextlib
+import errno
 import logging
+import os
 import queue
 import threading
 import time
+from collections.abc import Callable
 
 import serial
 from serial.serialutil import SerialException
@@ -33,6 +38,9 @@ class SerialManager:
         max_reconnect_delay: float,
         reconnect_backoff_multiplier: float,
         buffer_manager: BufferManager,
+        exclusive: bool = True,
+        suspended: bool = False,
+        on_suspend_change: Callable[[bool], None] | None = None,
     ):
         """Initialize serial manager."""
         self.port = port
@@ -66,7 +74,12 @@ class SerialManager:
 
         # Suspend flag: when True, monitor loop will not auto-reconnect.
         # Used to release the port for external tools (e.g. esptool).
-        self._suspended = False
+        self._suspended = bool(suspended)
+        self._on_suspend_change = on_suspend_change
+
+        # OS-level exclusive ownership (pyserial POSIX flock)
+        self.exclusive = exclusive
+        self._exclusive_active = False
 
         # Raw stream listeners (each is a queue.Queue of bytes objects)
         self._raw_listeners: list[queue.Queue] = []
@@ -84,7 +97,9 @@ class SerialManager:
 
     def stop(self):
         logger.info("Stopping serial manager...")
-        self.is_running = False
+        with self.lock:
+            self.is_running = False
+            self.is_connected = False
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_thread.join(timeout=5)
         if self.read_thread and self.read_thread.is_alive():
@@ -108,11 +123,9 @@ class SerialManager:
             if q in self._raw_listeners:
                 self._raw_listeners.remove(q)
         # Drain queue to allow garbage collection
-        try:
-            while not q.empty():
+        with contextlib.suppress(queue.Empty):
+            while True:
                 q.get_nowait()
-        except Exception:
-            pass
 
     def _broadcast_raw(self, data: bytes):
         if not data:
@@ -125,64 +138,106 @@ class SerialManager:
             except queue.Full:
                 # Drop if listener is too slow
                 logger.debug("Raw listener queue full; dropping chunk")
-            except Exception as e:
-                logger.debug(f"Raw listener enqueue error: {e}")
 
     # ---------------------- Connection handling ----------------------
+    @staticmethod
+    def _supports_exclusive_lock() -> bool:
+        return os.name == "posix"
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
+
+    def _apply_modem_lines(self, port: serial.Serial):
+        """Apply configured DTR/RTS, tolerating drivers without modem ioctls.
+
+        PTYs and some USB-serial drivers reject TIOCMBIS/TIOCMBIC with
+        ENOTTY or EINVAL; data I/O still works on those descriptors.
+        """
+        for line, value in (("dtr", self.dtr), ("rts", self.rts)):
+            try:
+                setattr(port, line, value)
+            except OSError as e:
+                if e.errno not in (errno.ENOTTY, errno.EINVAL):
+                    raise
+                logger.debug(f"Modem line {line.upper()} unsupported on {self.port}: {e}")
+
     def _connect(self) -> bool:
-        try:
-            with self.lock:
-                if self.serial_port and self.serial_port.is_open:
-                    self.is_connected = True
-                    return True
-                logger.info(f"Connecting to {self.port} at {self.baudrate} baud...")
-                self.serial_port = serial.Serial(
-                    port=self.port,
-                    baudrate=self.baudrate,
-                    bytesize=self.bytesize,
-                    parity=self.parity,
-                    stopbits=self.stopbits,
-                    timeout=self.timeout,
-                    write_timeout=self.write_timeout,
-                    dsrdtr=False,
-                    rtscts=False,
-                )
-                # Set DTR/RTS per config. CircuitPython needs DTR=True to
-                # enable serial output; Arduino boards may reset on DTR.
-                self.serial_port.dtr = self.dtr
-                self.serial_port.rts = self.rts
+        with self.lock:
+            if self._suspended:
+                logger.info(f"Not connecting to {self.port}: device is suspended")
+                return False
+            if self.serial_port and self.serial_port.is_open:
                 self.is_connected = True
-                self.connection_start_time = time.time()
-                self.last_error = None
-                logger.info(f"Connected to {self.port}")
-                if self.read_thread and self.read_thread.is_alive():
-                    self.read_thread.join(timeout=2)
-                self.read_thread = threading.Thread(target=self._read_loop, daemon=True)
-                self.read_thread.start()
                 return True
-        except SerialException as e:
-            self.last_error = str(e)
-            self.error_count += 1
-            logger.error(f"Failed to connect to {self.port}: {e}")
-            return False
-        except Exception as e:
-            self.last_error = str(e)
-            self.error_count += 1
-            logger.error(f"Unexpected error connecting to {self.port}: {e}")
-            return False
+            self._disconnect_locked()
+
+            if self.exclusive and not self._supports_exclusive_lock():
+                self.last_error = f"Exclusive serial port locking is not supported on platform '{os.name}'"
+                self.error_count += 1
+                self.is_connected = False
+                logger.error(f"Failed to connect to {self.port}: {self.last_error}")
+                return False
+
+            logger.info(f"Connecting to {self.port} at {self.baudrate} baud...")
+            serial_kwargs = {
+                "port": self.port,
+                "baudrate": self.baudrate,
+                "bytesize": self.bytesize,
+                "parity": self.parity,
+                "stopbits": self.stopbits,
+                "timeout": self.timeout,
+                "write_timeout": self.write_timeout,
+                "dsrdtr": False,
+                "rtscts": False,
+            }
+            if self._supports_exclusive_lock():
+                serial_kwargs["exclusive"] = self.exclusive
+
+            port = None
+            try:
+                port = serial.Serial(**serial_kwargs)
+                self._apply_modem_lines(port)
+            except (OSError, ValueError) as e:
+                if port is not None:
+                    with contextlib.suppress(OSError):
+                        port.close()
+                self.serial_port = None
+                self.is_connected = False
+                self._exclusive_active = False
+                self.last_error = str(e)
+                self.error_count += 1
+                logger.error(f"Failed to connect to {self.port}: {e}")
+                return False
+
+            self.serial_port = port
+            self._exclusive_active = self.exclusive
+            self.is_connected = True
+            self.connection_start_time = time.time()
+            self.last_error = None
+            logger.info(f"Connected to {self.port}")
+            if self.read_thread and self.read_thread.is_alive():
+                self.read_thread.join(timeout=2)
+            self.read_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self.read_thread.start()
+            return True
 
     def _disconnect(self):
         with self.lock:
-            if self.serial_port:
-                try:
-                    if self.serial_port.is_open:
-                        self.serial_port.close()
-                        logger.info(f"Disconnected from {self.port}")
-                except Exception as e:
-                    logger.error(f"Error closing serial port: {e}")
-                finally:
-                    self.serial_port = None
-                    self.is_connected = False
+            self._disconnect_locked()
+
+    def _disconnect_locked(self):
+        port = self.serial_port
+        self.serial_port = None
+        self.is_connected = False
+        self._exclusive_active = False
+        if port is not None:
+            try:
+                if port.is_open:
+                    port.close()
+                    logger.info(f"Disconnected from {self.port}")
+            except OSError as e:
+                logger.error(f"Error closing serial port: {e}")
 
     def _monitor_loop(self):
         current_delay = self.reconnect_delay
@@ -194,6 +249,8 @@ class SerialManager:
                 if self._connect():
                     current_delay = self.reconnect_delay
                     self.reconnect_count += 1
+                elif self._suspended:
+                    continue
                 else:
                     logger.info(f"Retrying connection in {current_delay:.1f}s...")
                     time.sleep(current_delay)
@@ -202,8 +259,7 @@ class SerialManager:
                 with self.lock:
                     if self.serial_port and not self.serial_port.is_open:
                         logger.warning("Serial port closed unexpectedly")
-                        self.is_connected = False
-                        self._disconnect()
+                        self._disconnect_locked()
                 time.sleep(1)
 
     # ---------------------- Reading & buffering ----------------------
@@ -211,8 +267,6 @@ class SerialManager:
         logger.info("Read loop started")
         line_buffer = b""
         # UTF-8 decoder state to handle multi-byte sequences across chunks
-        import codecs
-
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         last_data_time = time.time()
         partial_line_timeout = 1.0
@@ -269,7 +323,7 @@ class SerialManager:
                                     if decoded:
                                         self.buffer_manager.append(decoded)
                                         logger.debug(f"Buffered line: {decoded[:100]}")
-                            except Exception as e:
+                            except UnicodeError as e:
                                 logger.error(f"Error decoding serial data: {e}")
                 else:
                     # No data; defensive throttle in case the driver returns
@@ -292,25 +346,32 @@ class SerialManager:
                                 if decoded:
                                     self.buffer_manager.append(decoded)
                                     logger.debug(f"Buffered partial line (no raw re-broadcast): {decoded[:100]}")
-                        except Exception as e:
+                        except UnicodeError as e:
                             logger.error(f"Error decoding partial line: {e}")
                             # Reset decoder on error
                             utf8_decoder.reset()
                         line_buffer = b""
                         last_data_time = current_time
             except SerialException as e:
+                if not self.is_running or not serial_port.is_open:
+                    break
                 logger.error(f"Serial read error: {e}")
                 with self.lock:
                     self.last_error = str(e)
                     self.error_count += 1
-                    self.is_connected = False
                 self._disconnect()
                 break
-            except Exception as e:
+            except (OSError, ValueError, TypeError) as e:
+                # pyserial's POSIX read() dereferences self.fd again after
+                # select(); a concurrent suspend/stop close sets fd=None.
+                if not self.is_running or not self.is_connected or not serial_port.is_open:
+                    break
                 logger.error(f"Unexpected error in read loop: {e}")
                 with self.lock:
                     self.last_error = str(e)
                     self.error_count += 1
+                self._disconnect()
+                break
         logger.info("Read loop stopped")
 
     # ---------------------- Writing ----------------------
@@ -331,12 +392,12 @@ class SerialManager:
             self.last_error = str(e)
             self.error_count += 1
             logger.error(f"Serial write error: {e}")
-            self.is_connected = False
+            self._disconnect_locked()
             return {"success": False, "error": str(e), "bytes_written": 0}
-        except Exception as e:
+        except (OSError, UnicodeError) as e:
             self.last_error = str(e)
             self.error_count += 1
-            logger.error(f"Unexpected write error: {e}")
+            logger.error(f"Write error: {e}")
             return {"success": False, "error": str(e), "bytes_written": 0}
 
     # ---------------------- Reconnect & Status ----------------------
@@ -347,28 +408,48 @@ class SerialManager:
         then disconnects the port. The MCP server stays running and the
         buffer is preserved. Call resume() to re-acquire the port.
         """
-        if self._suspended:
-            return {"success": True, "already_suspended": True, "connected": False}
-        logger.info("Suspending serial port for external tool use")
-        self._suspended = True
-        self._disconnect()
-        return {"success": True, "already_suspended": False, "connected": False}
+        with self.lock:
+            already = self._suspended
+            if not already:
+                logger.info("Suspending serial port for external tool use")
+            self._suspended = True
+            self.is_connected = False
+            reader = self.read_thread
+        # Wait for an in-flight read/select to drop its kernel reference to the
+        # open file description so closing the fd releases flock before return.
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=5)
+        with self.lock:
+            self._disconnect_locked()
+        if not already and self._on_suspend_change is not None:
+            self._on_suspend_change(True)
+        return {"success": True, "already_suspended": already, "connected": False}
 
     def resume(self) -> dict:
         """Re-acquire serial port after external tool use.
 
         Clears the suspend flag and reconnects immediately.
         """
-        if not self._suspended:
-            return {"success": True, "already_resumed": True, "connected": self.is_connected}
-        logger.info("Resuming serial port after external tool use")
-        self._suspended = False
+        with self.lock:
+            if not self._suspended:
+                return {"success": True, "already_resumed": True, "connected": self.is_connected}
+            logger.info("Resuming serial port after external tool use")
+            self._suspended = False
+        if self._on_suspend_change is not None:
+            self._on_suspend_change(False)
         success = self._connect()
         return {"success": success, "connected": self.is_connected, "error": self.last_error if not success else None}
 
     def reconnect(self) -> dict:
+        with self.lock:
+            if self._suspended:
+                return {
+                    "success": False,
+                    "connected": False,
+                    "error": "Device is suspended; resume before reconnecting",
+                }
+            self._disconnect_locked()
         logger.info("Manual reconnection requested")
-        self._disconnect()
         time.sleep(0.5)
         success = self._connect()
         return {"success": success, "connected": self.is_connected, "error": self.last_error if not success else None}
@@ -380,6 +461,8 @@ class SerialManager:
                 uptime = round(time.time() - self.connection_start_time, 2)
             return {
                 "connected": self.is_connected,
+                "suspended": self._suspended,
+                "exclusive": self._exclusive_active,
                 "port": self.port,
                 "baudrate": self.baudrate,
                 "bytesize": self.bytesize,

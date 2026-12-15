@@ -179,12 +179,20 @@ Remove all buffered lines for a device. Returns count cleared.
 ### serial_control
 
 Control a device's serial connection:
-- `reconnect` -- force disconnect + reconnect
+- `reconnect` -- force disconnect + reconnect (refused while suspended)
 - `suspend` -- release the port for external tools (e.g. esptool
   flash). Server stays running, buffer preserved, auto-reconnect
-  disabled.
-- `resume` -- re-acquire port after external tool use. Background scan
-  picks up any port path changes.
+  disabled. Suspension is sticky per device across background scans
+  and USB unplug/replug until explicitly resumed.
+- `resume` -- clear suspension and re-acquire port after external tool
+  use, including port path changes from re-enumeration.
+
+Ports are opened with an OS-level exclusive lock (`flock` via pyserial's
+`exclusive=True`) on POSIX so a second opener is refused while connected
+or reconnecting. Set `exclusive: false` on a device (or in `defaults:`)
+to opt out; requesting exclusive mode on a platform without support
+fails explicitly rather than opening unlocked. Status reports `suspended`
+and `exclusive` alongside `connected`.
 
 ### server_shutdown
 

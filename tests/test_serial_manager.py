@@ -1,5 +1,6 @@
 """Tests for SerialManager with mocked pyserial."""
 
+import errno
 import time
 from unittest.mock import MagicMock, patch
 
@@ -168,6 +169,8 @@ class TestGetStatus:
         assert status["error_count"] == 0
         assert status["reconnect_count"] == 0
         assert status["uptime_seconds"] is None
+        assert status["suspended"] is False
+        assert status["exclusive"] is False
 
     def test_status_after_connect(self):
         mgr = _make_manager()
@@ -450,3 +453,78 @@ class TestSuspendResume:
                 mgr._monitor_loop()
 
             mock_connect.assert_not_called()
+
+    @patch("ttygeist.serial_manager.serial.Serial")
+    def test_init_suspended_does_not_open_until_resume(self, mock_serial_cls):
+        mock_serial_cls.return_value = _fake_serial()
+        mgr = _make_manager(suspended=True)
+        assert mgr.suspended is True
+        assert mgr.get_status()["suspended"] is True
+        assert mgr._connect() is False
+        mock_serial_cls.assert_not_called()
+
+        mgr.start()
+        try:
+            assert mgr.is_connected is False
+            mock_serial_cls.assert_not_called()
+            result = mgr.resume()
+            assert result["success"] is True
+            assert result["connected"] is True
+            assert mgr.suspended is False
+            assert mgr.get_status()["suspended"] is False
+        finally:
+            mgr.stop()
+
+    def test_suspend_and_resume_notify_listener(self):
+        changes = []
+        mgr = _make_manager(on_suspend_change=changes.append)
+        mgr.is_connected = True
+        mgr.serial_port = _fake_serial()
+        mgr.suspend()
+        mgr.suspend()
+        with patch.object(mgr, "_connect", return_value=True):
+            mgr.resume()
+        assert changes == [True, False]
+
+    def test_connect_does_not_swallow_programming_errors(self):
+        with patch("ttygeist.serial_manager.serial.Serial", side_effect=TypeError("bug")):
+            mgr = _make_manager()
+            with pytest.raises(TypeError, match="bug"):
+                mgr._connect()
+            assert mgr.is_connected is False
+
+    @pytest.mark.parametrize("err_no", [errno.ENOTTY, errno.EINVAL])
+    def test_unsupported_modem_line_ioctl_tolerated(self, err_no):
+        class _Port(MagicMock):
+            @property
+            def dtr(self):
+                return False
+
+            @dtr.setter
+            def dtr(self, value):
+                raise OSError(err_no, "unsupported")
+
+        mock_port = _Port(is_open=True, in_waiting=0)
+        with patch("ttygeist.serial_manager.serial.Serial", return_value=mock_port):
+            mgr = _make_manager()
+            assert mgr._connect() is True
+            assert mgr.is_connected is True
+            mgr._disconnect()
+
+    def test_real_modem_line_io_error_closes_port(self):
+        class _Port(MagicMock):
+            @property
+            def dtr(self):
+                return False
+
+            @dtr.setter
+            def dtr(self, value):
+                raise OSError(errno.EIO, "I/O error")
+
+        mock_port = _Port(is_open=True, in_waiting=0)
+        with patch("ttygeist.serial_manager.serial.Serial", return_value=mock_port):
+            mgr = _make_manager()
+            assert mgr._connect() is False
+            assert mgr.is_connected is False
+            assert mgr.serial_port is None
+            mock_port.close.assert_called_once()

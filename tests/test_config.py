@@ -52,6 +52,12 @@ class TestDeviceParsing:
         cfg = load_config(config_path=path)
         assert cfg.devices["mydev"].baud == 460800
 
+    def test_exclusive_defaults_true_and_overridable(self, tmp_config_file, clean_env):
+        path = tmp_config_file("devices:\n  locked: 'S1'\n  unlocked:\n    serial: 'S2'\n    exclusive: false\n")
+        cfg = load_config(config_path=path)
+        assert cfg.devices["locked"].exclusive is True
+        assert cfg.devices["unlocked"].exclusive is False
+
 
 class TestBlockList:
     def test_block_list(self, tmp_config_file, clean_env):

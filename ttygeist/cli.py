@@ -91,6 +91,7 @@ def cmd_status(args):
         status = client.serial_status()
         print("Serial Connection:")
         print(f"  Connected: {status['connected']}")
+        print(f"  Suspended: {status.get('suspended', False)}")
         print(f"  Port: {status['port']}")
         print(f"  Baudrate: {status['baudrate']}")
         if status["uptime_seconds"]:

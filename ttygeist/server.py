@@ -181,6 +181,7 @@ def create_mcp_server(cfg: Config) -> FastMCP:
             serial_info = (
                 await asyncio.wait_for(asyncio.to_thread(sm.get_status), timeout=5.0) if sm else {"connected": False}
             )
+            serial_info["suspended"] = entry.suspended
 
             buffer_info = await asyncio.wait_for(asyncio.to_thread(buf.get_stats), timeout=2.0) if buf else {}
 
@@ -366,9 +367,9 @@ def create_mcp_server(cfg: Config) -> FastMCP:
 
         Args:
             action: "reconnect", "suspend", or "resume".
-                suspend releases the port for external tools (esptool).
-                resume re-acquires after external tool use. Background
-                scan will pick up any port path changes automatically.
+                suspend releases the port for external tools (esptool)
+                and stays suspended across background scans and replug.
+                resume clears suspension and re-acquires the port.
             device: Device name. Optional when only one device exists.
         """
         valid_actions = ("reconnect", "suspend", "resume")
@@ -378,14 +379,14 @@ def create_mcp_server(cfg: Config) -> FastMCP:
         try:
             entry = _resolve_device(device)
             sm = entry.serial_manager
-            if sm is None:
-                return {"success": False, "error": f"Device '{entry.name}' not connected"}
 
             if action == "suspend":
-                result = await asyncio.wait_for(asyncio.to_thread(sm.suspend), timeout=10.0)
+                result = await asyncio.wait_for(asyncio.to_thread(registry.suspend, entry.name), timeout=10.0)
             elif action == "resume":
-                result = await asyncio.wait_for(asyncio.to_thread(sm.resume), timeout=10.0)
+                result = await asyncio.wait_for(asyncio.to_thread(registry.resume, entry.name), timeout=10.0)
             else:
+                if sm is None:
+                    return {"success": False, "error": f"Device '{entry.name}' not connected"}
                 result = await asyncio.wait_for(asyncio.to_thread(sm.reconnect), timeout=10.0)
 
             return {

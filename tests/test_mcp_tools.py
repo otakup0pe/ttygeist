@@ -12,8 +12,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastmcp import Client
 
+import ttygeist.server as srv
 from ttygeist.buffer_manager import BufferManager
 from ttygeist.config import Config, DeviceConfig
+from ttygeist.device_registry import DeviceEntry
 
 
 def _serial_mock():
@@ -42,6 +44,16 @@ def _serial_mock():
         "connected": True,
         "error": None,
     }
+    mock.suspend.return_value = {
+        "success": True,
+        "already_suspended": False,
+        "connected": False,
+    }
+    mock.resume.return_value = {
+        "success": True,
+        "connected": True,
+        "error": None,
+    }
     mock.start.return_value = None
     mock.stop.return_value = None
     return mock
@@ -65,8 +77,6 @@ def mcp_env():
     Uses a real BufferManager and mocked SerialManager. Single device
     named 'testdev' so the device parameter is implicit in all tools.
     """
-    import ttygeist.server as srv
-
     serial_mock = _serial_mock()
     buf = BufferManager(max_size_bytes=4096, line_limit=100)
 
@@ -246,7 +256,38 @@ class TestSerialStatus:
         assert result["success"] is True
         assert result["device"] == "testdev"
         assert result["serial"]["connected"] is True
+        assert result["serial"]["suspended"] is False
         assert "current_lines" in result["buffer"]
+
+    async def test_fleet_status_includes_suspended(self, mcp_env):
+        client, _, serial_mock = mcp_env
+        srv.registry.devices["other"] = DeviceEntry(
+            name="other",
+            config=DeviceConfig(name="other", serial="OTHER1"),
+        )
+        async with client:
+            suspended = await _call(client, "serial_control", action="suspend")
+            assert suspended["success"] is True
+            fleet = await _call(client, "serial_status")
+            assert fleet["devices"]["testdev"]["suspended"] is True
+            single = await _call(client, "serial_status", device="testdev")
+            assert single["serial"]["suspended"] is True
+            resumed = await _call(client, "serial_control", action="resume")
+            assert resumed["success"] is True
+            fleet_after = await _call(client, "serial_status")
+            assert fleet_after["devices"]["testdev"]["suspended"] is False
+
+    async def test_resume_when_serial_manager_absent(self, mcp_env):
+        client, _, serial_mock = mcp_env
+        entry = srv.registry.devices["testdev"]
+        entry.suspended = True
+        entry.serial_manager = None
+        serial_mock.suspend.return_value = {"success": True, "connected": False}
+        async with client:
+            result = await _call(client, "serial_control", action="resume")
+        assert result["success"] is True
+        assert entry.suspended is False
+        assert entry.serial_manager is not None
 
     async def test_explicit_device_name(self, mcp_env):
         client, _, _ = mcp_env

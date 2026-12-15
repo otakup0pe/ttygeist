@@ -111,6 +111,7 @@ class DeviceEntry:
     usb_info: USBInfo | None = None
     firmware_info: FirmwareInfo = field(default_factory=FirmwareInfo)
     auto_discovered: bool = False
+    suspended: bool = False
     _fw_scan_done: bool = False
 
     @property
@@ -124,6 +125,7 @@ class DeviceEntry:
             "name": self.name,
             "port": self.port,
             "connected": self.connected,
+            "suspended": self.suspended,
         }
         if self.auto_discovered:
             result["auto_discovered"] = True
@@ -288,8 +290,9 @@ class DeviceRegistry:
                     seen_ports.add(port_info.device)
 
             # Sweep for devices whose port vanished since last scan.
-            # Auto-discovered devices get removed entirely.
-            # Named devices (from config) keep their entry but lose port/connection.
+            # Unsuspended auto-discovered devices are removed entirely.
+            # Named and suspended devices keep their entry (and suspend state)
+            # without port/connection so replug re-matches without resuming.
             # Non-USB devices (explicit port:, no serial:) are not discovered via
             # enumeration so they are never in seen_ports -- skip them.
             stale = []
@@ -306,10 +309,9 @@ class DeviceRegistry:
                     entry.serial_manager.stop()
                     entry.serial_manager = None
                     logger.info(f"Device '{name}' disconnected (port {entry.port} gone)")
-                if entry.auto_discovered:
+                if entry.auto_discovered and not entry.suspended:
                     stale.append(name)
                 else:
-                    # Named device: clear port, keep entry for re-match on replug
                     entry.port = None
                     entry.usb_info = None
 
@@ -330,8 +332,14 @@ class DeviceRegistry:
                 logger.warning(f"Device '{name}' has no port assigned")
                 return False
 
-            if entry.serial_manager is not None and entry.connected:
-                return True
+            if entry.serial_manager is not None:
+                same_port = entry.serial_manager.port == entry.port
+                if same_port and entry.connected:
+                    return True
+                if same_port and entry.suspended and entry.serial_manager.suspended:
+                    return True
+                entry.serial_manager.stop()
+                entry.serial_manager = None
 
             if entry.buffer_manager is None:
                 entry.buffer_manager = BufferManager(
@@ -354,6 +362,9 @@ class DeviceRegistry:
                 max_reconnect_delay=cfg.max_reconnect_delay,
                 reconnect_backoff_multiplier=cfg.reconnect_backoff_multiplier,
                 buffer_manager=entry.buffer_manager,
+                exclusive=cfg.exclusive,
+                suspended=entry.suspended,
+                on_suspend_change=lambda suspended, device_name=name: self._set_suspended(device_name, suspended),
             )
             entry.serial_manager.start()
             logger.info(f"Device '{name}' connecting to {entry.port} at {cfg.baud} baud")
@@ -394,6 +405,40 @@ class DeviceRegistry:
                 entry.serial_manager.stop()
                 logger.info(f"Device '{name}' disconnected")
 
+    def suspend(self, name: str) -> dict:
+        """Suspend a device until explicitly resumed, surviving scans and replug."""
+        with self.lock:
+            entry = self._get_locked(name)
+            already = entry.suspended
+            entry.suspended = True
+            sm = entry.serial_manager
+        result = sm.suspend() if sm is not None else {"success": True, "connected": False}
+        result["already_suspended"] = already
+        return result
+
+    def resume(self, name: str) -> dict:
+        """Clear sticky suspension and re-acquire the device if a port is present."""
+        with self.lock:
+            entry = self._get_locked(name)
+            already = not entry.suspended
+            entry.suspended = False
+            sm = entry.serial_manager
+            port = entry.port
+        if sm is not None:
+            result = sm.resume()
+        elif port is not None:
+            success = self.connect(name)
+            result = {"success": success, "connected": entry.connected, "error": None}
+        else:
+            result = {"success": True, "connected": False, "error": None}
+
+        with self.lock:
+            if entry.auto_discovered and entry.port is None and not entry.connected:
+                self.devices.pop(name, None)
+        if already:
+            result["already_resumed"] = True
+        return result
+
     def disconnect_all(self):
         """Stop all serial connections."""
         with self.lock:
@@ -401,7 +446,7 @@ class DeviceRegistry:
                 if entry.serial_manager is not None:
                     try:
                         entry.serial_manager.stop()
-                    except Exception as e:
+                    except OSError as e:
                         logger.error(f"Error disconnecting '{name}': {e}")
 
     def resolve(self, name: str | None = None) -> DeviceEntry:
@@ -464,7 +509,7 @@ class DeviceRegistry:
                 new = result.get("new", [])
                 if new:
                     logger.info(f"Background scan found new devices: {new}")
-            except Exception as e:
+            except OSError as e:
                 logger.error(f"Background scan error: {e}")
             time.sleep(interval)
 
@@ -540,6 +585,12 @@ class DeviceRegistry:
         if name not in self.devices:
             raise DeviceNotFoundError(name, list(self.devices.keys()))
         return self.devices[name]
+
+    def _set_suspended(self, name: str, suspended: bool):
+        with self.lock:
+            entry = self.devices.get(name)
+            if entry is not None:
+                entry.suspended = suspended
 
     @staticmethod
     def _is_ghost_port(port_info) -> bool:

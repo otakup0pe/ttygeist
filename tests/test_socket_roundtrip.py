@@ -108,6 +108,7 @@ class TestSerialStatus:
         assert result["connected"] is True
         assert result["port"] == "/dev/ttyTEST"
         assert result["baudrate"] == 115200
+        assert result["suspended"] is False
         assert "buffer_stats" in result
 
 

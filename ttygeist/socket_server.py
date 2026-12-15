@@ -193,6 +193,7 @@ class SocketServer:
                 buffer_stats = buf.get_stats()
                 result = {
                     "connected": status["connected"],
+                    "suspended": status.get("suspended", False),
                     "port": status["port"],
                     "baudrate": status["baudrate"],
                     "uptime_seconds": status["uptime_seconds"],

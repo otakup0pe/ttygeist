@@ -42,6 +42,7 @@ _SERIAL_DEFAULTS = {
     "write_timeout": 1.0,
     "dtr": True,
     "rts": False,
+    "exclusive": True,
     "reconnect_delay": 2.0,
     "max_reconnect_delay": 30.0,
     "reconnect_backoff_multiplier": 1.5,
@@ -97,6 +98,7 @@ class DeviceConfig:
     write_timeout: float = 1.0
     dtr: bool = True
     rts: bool = False
+    exclusive: bool = True
     reconnect_delay: float = 2.0
     max_reconnect_delay: float = 30.0
     reconnect_backoff_multiplier: float = 1.5
