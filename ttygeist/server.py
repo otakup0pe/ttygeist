@@ -138,6 +138,9 @@ def create_mcp_server(cfg: Config) -> FastMCP:
 
     # Signal handlers
     def _signal_handler(signum, frame):
+        # A nested signal must let the first shutdown finish before exiting.
+        if _shutdown_executed:
+            return
         sig_name = signal.Signals(signum).name
         graceful_shutdown(f"signal {sig_name}")
         sys.exit(0)

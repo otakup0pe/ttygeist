@@ -111,6 +111,41 @@ def mcp_env():
     srv._shutdown_executed = False
 
 
+def test_signal_during_shutdown_completes_socket_cleanup(tmp_path, monkeypatch):
+    socket_path = tmp_path / "ttygeist.sock"
+    monkeypatch.setattr(srv, "registry", None)
+    monkeypatch.setattr(srv, "socket_server", None)
+    monkeypatch.setattr(srv, "_shutdown_executed", False)
+
+    with (
+        patch.object(srv, "DeviceRegistry"),
+        patch.object(srv.signal, "signal") as register_signal,
+        patch.object(srv.atexit, "register"),
+    ):
+        srv.create_mcp_server(Config(socket_path=str(socket_path)))
+
+    term_handler = next(
+        handler
+        for signum, handler in (call.args for call in register_signal.call_args_list)
+        if signum == srv.signal.SIGTERM
+    )
+    stop_socket = srv.socket_server.stop
+
+    def stop_with_second_signal():
+        term_handler(srv.signal.SIGTERM, None)
+        stop_socket()
+
+    monkeypatch.setattr(srv.socket_server, "stop", stop_with_second_signal)
+    try:
+        assert socket_path.is_socket()
+        with pytest.raises(SystemExit) as exit_state:
+            term_handler(srv.signal.SIGTERM, None)
+        assert exit_state.value.code == 0
+        assert not socket_path.exists()
+    finally:
+        stop_socket()
+
+
 class TestSerialRead:
     async def test_read_all(self, mcp_env):
         client, buf, _ = mcp_env
